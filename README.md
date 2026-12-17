@@ -17,9 +17,12 @@ If the page says the app has gone to sleep, click the button to wake it up and w
 
 ## Using the app
 
-1. **Upload the URNs file** as Excel (`.xlsx`). DRS exports it as a text (`.txt`) file: open that file in Excel and save it as an Excel workbook first. The app removes rows with no `FILE-URN` (such as the METS `.xml` rows) and says how many rows remain.
-2. **Upload the descriptive metadata file** (`.xlsx`).
-3. **Check the match fields:** `FILE-OSN` in the URNs file and `FileName` in the descriptive metadata are picked automatically when present. The app uses them to pair each image with its row of descriptive metadata.
+1. **Upload the URNs file** exported from DRS, as it comes: Excel (`.xlsx`), CSV, or text (`.txt`). Both the older DRS export (`FILE-URN`, `FILE-OSN`, `OBJ-OSN` columns) and the newer one (an object row followed by its image rows) work.
+2. **Upload the descriptive metadata file:** Excel, CSV, or text.
+3. **Check each file's selections:** the worksheet, the header row (the row with column names), and the columns below. The app usually picks these correctly. Open **Preview the first rows** to check. For CSV or text files with garbled text, open **Text file options** and try another encoding (for Hebrew, try Windows-1255).
+   - **URN column:** each image's delivery URN (`FILE-URN` or `Delivery URN`). Rows with no URN (such as the METS `.xml` rows) are skipped, and the app says how many images it found.
+   - **Match fields:** the item ID found in both files, used to pair each image with its row of descriptive metadata. In the URNs file this is the object ID (`Object OSN` or `FILE-OSN`); in the descriptive metadata, `FileName` or the column whose values match (such as `directory`).
+   - **Classification number column:** the object ID (`Object OSN` or `OBJ-OSN`). See *What the app fills in*.
 4. **Answer the questions about the batch:**
    - **Metadata type:** Posters, Ephemera, Memorabilia, or Photographs.
    - **Cataloging type:** Full Cataloging or Provisional Records (the default).
@@ -28,9 +31,9 @@ If the page says the app has gone to sleep, click the button to wake it up and w
    - **General note:** a column from your descriptive metadata, your own text, or no note.
 5. **Enter the creator and subject** (optional). Whatever you type is used for every row.
 6. **Choose the rights statement** (the standard Harvard statement, or your own text) and the **crediting source** (the fund that paid for digitization).
-7. **Check the preview** of the first 10 rows, then click **Download** for Excel or CSV.
+7. **Check the preview** of the first 10 rows and any warnings above it, then click **Download** for Excel or CSV. The file is named after the URNs file, for example `JDMP_JPCDPAFI1-1845-1.xlsx`.
 
-The download buttons appear only once every required choice is made. If something is missing, the app lists it.
+The download buttons appear once both files are uploaded, but stay greyed out until every required choice is made. The app lists what is still missing, including any "OTHER" text box left empty.
 
 ### Optional: preview the images
 
@@ -57,7 +60,7 @@ The other columns come from your files and choices:
 | Column | Where it comes from |
 |---|---|
 | **Filename** | `drs:` followed by the item's URN |
-| **Repository Classification Number, Image Classification Number** | The item's `OBJ-OSN`, in capitals, with the first underscore removed (`JPHP_457_1` becomes `JPHP457_1`) |
+| **Repository Classification Number, Image Classification Number** | The object ID from the classification number column, in capitals, with the first underscore removed (`JPHP_457_1` becomes `JPHP457_1`). All images of one object share it. |
 | **Repository Number** | The same, followed by ` (classification)` |
 | **Title** | See *Titles* below |
 | **Date Description, Earliest and Latest Dates** (both the ARTstor and standard versions) | Your start and end date columns. See *Dates* below. |
@@ -84,7 +87,7 @@ The other columns come from your files and choices:
 
 ### Dates
 
-Dates must be years (such as `1934`).
+Dates should be years (such as `1934`). If a cell holds more than a year, such as `1840s?`, `ca. 1900`, or `1995-05-01`, the app takes the first four-digit year from it and lists those items so you can check them. A date with no year in it (such as `unknown`) counts as blank.
 
 | Your spreadsheet | Date Description | Earliest | Latest |
 |---|---|---|---|
@@ -93,18 +96,19 @@ Dates must be years (such as `1934`).
 | Start only | the start year | start | start |
 | End only | the end year | end | end |
 | Start later than end | the start year | start | start |
-| Both blank | 1900-2025 | 1900 | 2025 |
+| Both blank | 1900-(this year) | 1900 | this year |
 
-The app warns you when any of the last three cases happens, so you can check those rows.
+The app warns you when any of the last three cases happens, and names the items, so you can check those rows.
 
 ## Good to know
 
 - **Rows are paired by the match fields, not by position.** The two files can be in any order. The download follows the order of the URNs file, with one row per image.
-- For a multi-image item, give **each image its own row** in the descriptive metadata, with a match value matching that image's `FILE-OSN` (for example `JPHP_457_4_1` and `JPHP_457_4_2`).
+- **Several images can share one row of descriptive metadata.** For example, in the newer DRS export, the images `JPCDPAFI1.0001` and `JPCDPAFI1.0002` both belong to object `JPCDPAFI1`, which has one metadata row. Each image still gets its own row in the download.
 - The app warns you if:
-  - an item is in one file but not the other. An image with no descriptive metadata still gets a row, but its title, note, and country show `nan` and it gets the default dates. Fix these before downloading.
+  - an image's item is missing from the descriptive metadata. That image still gets a row, but with a blank title, note, and country, and the default dates. Fix these before downloading.
+  - a title, country, or classification number is blank. The cell is left blank in the download; the app names the items.
+  - Metadata rows for items not in this batch are simply left out (the app shows how many), so one metadata file can cover several batches.
   - the same match value appears more than once in the descriptive metadata. Only the first of those rows is used.
-  - the two files have a different number of rows.
 - The CSV download opens correctly in Excel, including Hebrew and other non-English characters.
 - Nothing you upload is saved. Closing or reloading the page clears everything.
 
@@ -112,11 +116,13 @@ The app warns you when any of the last three cases happens, so you can check tho
 
 | Problem | What to do |
 |---|---|
-| "Column 'FILE-URN' not found" | The URNs file is not a DRS export, or its column names were changed. Upload the original export, saved as Excel. |
-| The URNs `.txt` file cannot be selected | The app takes Excel only. Open the `.txt` file in Excel and save it as `.xlsx`. |
-| "Key mismatch detected" | The lists show which items are in one file but not the other. Check for typos or extra spaces in the match values, or add the missing rows. |
-| "Duplicate Match Field values" | Two rows of descriptive metadata have the same match value. Give each image its own value. |
-| "Template missing expected column(s)" | The uploaded template is not the standard SharedShelf template. Remove it to use the default. |
+| No URN column is picked, or "0 images found" | Check the worksheet and header row (newer DRS Excel exports keep the data on the **Data** worksheet), then choose the URN column by hand. |
+| Garbled text in the preview (CSV or text files) | Open **Text file options** and try another encoding. For Hebrew, try Windows-1255. |
+| ".xls files are not supported" | Open the file in Excel and save it as `.xlsx`. |
+| "Key mismatch detected" | The list shows items in the URNs file with no descriptive metadata. Check the match fields, look for typos in the match values, or add the missing rows. |
+| "Duplicate Match Field values" | Two rows of descriptive metadata have the same match value. Only the first is used; remove or fix the other. |
+| "The template is missing these columns" | The uploaded template is not the standard SharedShelf template. Remove it to use the default. |
+| The download buttons are greyed out | Read the message above them: it lists the choices or text still needed. |
 | A crediting source is missing from the list | Upload an updated crediting table under **Optional Uploads**, or choose **OTHER** and type the note. |
 | No image in the preview | Click **Open in browser** and log in with your HarvardKey, then return to the app. |
 
@@ -129,9 +135,10 @@ The app warns you when any of the last three cases happens, so you can check tho
   | Script | Version | Link | Status |
   |---|---|---|---|
   | `jdmp_v2.py` | Reduced (keeps only the columns it fills) | [jdmpnew.streamlit.app](https://jdmpnew.streamlit.app/) | **Official.** This is the link to give library staff. |
-  | `jdmp_v1.py` | Full (keeps all template columns) | [jdmpold.streamlit.app](https://jdmpold.streamlit.app/) | Older; not all formatting and other updates carried over, and rows are still paired by position |
-  | `jdmp_v3.py` | Reduced, plus `.txt` URNs upload | [jdmptxt.streamlit.app](https://jdmptxt.streamlit.app/) | Trial: same as v2, but also accepts the DRS `.txt` export directly |
+  | `jdmp_v1.py` | Full (keeps all template columns) | [jdmpold.streamlit.app](https://jdmpold.streamlit.app/) | **Outdated** (the app says so): no longer updated, reads Excel only, and pairs rows by position |
 
+- **Code:** `jdmp_v2.py` is the app; `file_import.py` reads the uploaded files (Excel, CSV, TSV, TXT; worksheet and header row) and turns a newer DRS export into one row per image with its `Object OSN`. `jdmp_v1.py` reads Excel only.
+- **Requirements:** `requirements.txt` sets minimum and maximum versions (Streamlit 1.49+, pandas 2.2–3.x, openpyxl 3.1+), because Streamlit Community Cloud installs the newest versions allowed. The app is tested with both pandas 2 and pandas 3.
 - **Default files** (read from the app's folder):
   - `SharedShelf Template.xlsx`: the empty template whose column headers define the output.
   - `Notes-Crediting - Translation Table - Column DB.xlsx`: two columns, `source` (the short fund name shown in the app) and `notes` (the full crediting text). Add a row here to add a fund.

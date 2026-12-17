@@ -3,9 +3,10 @@ import pandas as pd
 import io
 from openpyxl.styles import Border, Side, Alignment
 
-st.set_page_config(page_title="JDMP Full", layout="centered")
+st.set_page_config(page_title="JDMP Full (Outdated)", layout="centered")
 
 st.title("Judaica Digital Metadata Parser (Full Version)")
+st.warning("**Outdated version.** This version is no longer updated: it reads Excel files only and pairs the two files by row order, not by match field. Please use the current version: [jdmpnew.streamlit.app](https://jdmpnew.streamlit.app/).")
 #st.header("Importing, Cleaning, Validation, Template Population, Exporting")
 
 # --- upload files ---
