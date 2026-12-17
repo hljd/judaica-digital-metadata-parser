@@ -6,7 +6,7 @@ from openpyxl.styles import Border, Side, Alignment
 st.set_page_config(page_title="JDMP Reduced", layout="centered")
 
 st.title("Judaica Digital Metadata Parser (Reduced Version)")
-st.header("Exporting SharedShelf template with selected columns only")
+st.header("Exporting SharedShelf templates with selected columns only")
 
 # --- upload files ---
 urns_file = st.file_uploader("**Upload URNs Excel**", type=["xlsx"])
@@ -71,6 +71,7 @@ missing_selections = []
 
 if urns_file:
     urns_df = pd.read_excel(urns_file)
+    st.divider()
     st.subheader("URNs")
 
     # drop rows with NaN or blank FILE-URN
@@ -84,8 +85,14 @@ if urns_file:
     urns_cols = urns_df.columns.tolist()
     urns_cols_with_none = [None] + urns_cols
 
-    # select match field
-    urns_key_col = st.selectbox("**Select Match Field from URNs Spreadsheet (usually FILE-OSN)**", urns_cols_with_none)
+    # match field & default column
+    urns_default_col = "FILE-OSN"
+    urns_default_idx = urns_cols_with_none.index(urns_default_col) if urns_default_col in urns_cols_with_none else 0
+    urns_key_col = st.selectbox(
+        "**Select Match Field from URNs Spreadsheet (default: FILE-OSN)**",
+        urns_cols_with_none,
+        index=urns_default_idx
+    )
 
     if urns_key_col is None:
         missing_selections.append("Match Field for URNs Spreadsheet")
@@ -154,22 +161,31 @@ if urns_file and "FILE-URN" in urns_df.columns:
 # --- descriptive metadata file handling (relevant selections included) ---
 if desc_file:
     desc_df = pd.read_excel(desc_file)
+    st.divider()
     st.subheader("Descriptive Metadata")
 
     desc_cols = desc_df.columns.tolist()
     desc_cols_with_none = [None] + desc_cols
 
+    # match field & default column
+    desc_default_col = "FileName"
+    desc_default_idx = desc_cols_with_none.index(desc_default_col) if desc_default_col in desc_cols_with_none else 0
+    desc_key_col = st.selectbox(
+        "**Select Match Field from Desc Metadata Spreadsheet (default: FileName)**",
+        desc_cols_with_none,
+        index=desc_default_idx
+    )
+
     # select types
     metadata_type = st.selectbox("**Select Metadata Type**", [None, "Posters", "Ephemera", "Memorabilia", "Photographs"])
-    cataloging_type = st.radio("**Select Cataloging Type**", [ "Full Cataloging", "Provisional Records"], horizontal=True)
+    cataloging_type = st.radio("**Select Cataloging Type**", ["Full Cataloging", "Provisional Records"], index=1, horizontal=True)
     geographic_type = st.selectbox("**Select Geographic Type**", [None, "Israel", "World Judaica"])
     if geographic_type == "World Judaica":
-        artstor_country_col = st.selectbox("**Select Country Column from Desc Metadata Spreadsheet**", desc_cols_with_none)
+        artstor_country_col = st.selectbox("Select Country Column from Desc Metadata Spreadsheet", desc_cols_with_none)
     else:
         artstor_country_col = ""
 
     # select columns
-    desc_key_col = st.selectbox("**Select Match Field from Desc Metadata Spreadsheet**", desc_cols_with_none, index=2)  # default: 2nd column
     desc_title_col = st.selectbox("**Select Title Column from Desc Metadata Spreadsheet**", desc_cols_with_none)
     desc_start_date_col = st.selectbox("**Select Start Date Column from Desc Metadata Spreadsheet**", desc_cols_with_none)
     desc_end_date_col = st.selectbox("**Select End Date Column from Desc Metadata Spreadsheet**", desc_cols_with_none)
@@ -202,8 +218,6 @@ if desc_file:
 
 # --- template-related selections ---
 if urns_file and desc_file and template_df is not None:
-    st.subheader("Template Population")
-
     # enter creator & subject info
     template_creator = st.text_area("**Enter Creator Information**")
     template_subject = st.text_area("**Enter Subject Information**")
@@ -285,8 +299,8 @@ if urns_file and desc_file and template_df is not None:
     try:
         template_out.loc[:, "SSID"] = "NEW"
         template_out.loc[:, "File Count"] = 1
-        template_out.loc[:, "Repository[34349]"] = "Judaica Division, Widener Library[9000347138]"
-        template_out.loc[:, "Image Repository[34365]"] = "Judaica Division, Widener Library[9000347138]"
+        template_out.loc[:, "Repository[34349]"] = "Judaica Division, Widener Library"
+        template_out.loc[:, "Image Repository[34365]"] = "Judaica Division, Widener Library"
         template_out.loc[:, "Send To Harvard[34382]"] = True
         template_out.loc[:, "In House Use Only[34383]"] = False
         template_out.loc[:, "Export Only In Group[34411]"] = False
@@ -358,29 +372,25 @@ if urns_file and desc_file and template_df is not None:
         if cataloging_type == "Full Cataloging":
             populated_titles = titles
 
-        elif cataloging_type == "Provisional Records" and geographic_type == "Israel":
+        if cataloging_type == "Provisional Records" and geographic_type == "Israel":
             if metadata_type == "Posters":
                 populated_titles = "Israel Poster Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            elif metadata_type == "Ephemera":
+            if metadata_type == "Ephemera":
                 populated_titles = "Israel Ephemera Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            elif metadata_type == "Memorabilia":
+            if metadata_type == "Memorabilia":
                 populated_titles = "Israel Realia Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            elif metadata_type == "Photographs":
+            if metadata_type == "Photographs":
                 populated_titles = "Israel Photograph Collection - " + titles + " [CATALOGING IN PROCESS.]"
         
-        elif cataloging_type == "Provisional Records" and geographic_type == "World Judaica":
+        if cataloging_type == "Provisional Records" and geographic_type == "World Judaica":
             if metadata_type == "Posters":
                 populated_titles = "Judaica Poster Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            elif metadata_type == "Ephemera":
+            if metadata_type == "Ephemera":
                 populated_titles = "Judaica Ephemera Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            elif metadata_type == "Memorabilia":
+            if metadata_type == "Memorabilia":
                 populated_titles = "Judaica Realia Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            elif metadata_type == "Photographs":
+            if metadata_type == "Photographs":
                 populated_titles = "Judaica Photograph Collection - " + titles + " [CATALOGING IN PROCESS.]"
-
-        else:
-            st.warning("**Unknown Cataloging Type; titles left blank.**")
-            populated_titles = ""
 
         try:
             template_out.loc[:, "Title[34338]"] = populated_titles
@@ -400,7 +410,7 @@ if urns_file and desc_file and template_df is not None:
             except KeyError as e:
                 st.error(f"**Template missing expected column(s) for Metadata Type-related population: {e}**")
         
-        elif metadata_type == "Ephemera":
+        if metadata_type == "Ephemera":
             try:
                 #template_out.loc[:, "Creator[34336]"] = ""
                 template_out.loc[:, "Materials/Techniques[34345]"] = "ephemera"
@@ -411,18 +421,18 @@ if urns_file and desc_file and template_df is not None:
             except KeyError as e:
                 st.error(f"**Template missing expected column(s) for Metadata Type-related population: {e}**")
         
-        elif metadata_type == "Memorabilia":
+        if metadata_type == "Memorabilia":
             try:
                 template_out.loc[:, "Creator[34336]"] = ""
-                template_out.loc[:, "Materials/Techniques[34345]"] = "xxx (placeholder)"
-                template_out.loc[:, "Work Type[34348]"] = "xxx (placeholder)"
-                template_out.loc[:, "Materials Techniques Note[2560408]"] = "xxx (placeholder)"
+                template_out.loc[:, "Materials/Techniques[34345]"] = ""
+                template_out.loc[:, "Work Type[34348]"] = ""
+                template_out.loc[:, "Materials Techniques Note[2560408]"] = ""
 
                 template_meta_type_cols = ["Creator[34336]", "Materials/Techniques[34345]", "Work Type[34348]", "Materials Techniques Note[2560408]"]
             except KeyError as e:
                 st.error(f"**Template missing expected column(s) for Metadata Type-related population: {e}**")
         
-        elif metadata_type == "Photographs":
+        if metadata_type == "Photographs":
             try:
                 template_out.loc[:, "Creator[34336]"] = ""
                 template_out.loc[:, "Materials/Techniques[34345]"] = "photographs"
@@ -527,7 +537,11 @@ if urns_file and desc_file and template_df is not None:
     non_empty_cols = set()
     for col in template_out.columns:
         series = template_out[col]
-        has_content = series.astype(str).str.strip().replace("nan", "").ne("").any()
+        cleaned = series.where(series.notna(), "")
+        cleaned = cleaned.astype(str).str.strip()
+        cleaned = cleaned.replace(["nan", "NaN", "None", "NONE", "NaT", "<NA>"], "")
+        has_content = cleaned.ne("").any()
+
         if has_content:
             non_empty_cols.add(col)
 
@@ -542,7 +556,18 @@ if urns_file and desc_file and template_df is not None:
     # - plus Creator/Subject/... (as required) always
     keep_cols_set = non_empty_cols.union(mentioned_cols).union(always_keep)
     keep_cols = [c for c in template_order if (c in keep_cols_set and c in template_out.columns)]
-    template_export = template_out.loc[:, keep_cols].copy()    
+    template_export = template_out.loc[:, keep_cols].copy()
+
+    # column reduction debug
+    # st.write(f"Total columns in template_out: {len(template_out.columns)}")
+    # st.write(f"Total columns after reduction: {len(template_export.columns)}")
+
+    # removed_cols = [c for c in template_out.columns if c not in template_export.columns]
+    # st.write(f"Columns removed: {len(removed_cols)}") 
+
+    # st.write(f"Columns with content_new: {len(non_empty_cols)}")
+    # st.write(f"Columns explicitly mentioned: {len(mentioned_cols)}")
+    # st.write(f"Always-keep columns: {always_keep}")  
 
 # --- preview ---
     st.dataframe(template_export.head(10))

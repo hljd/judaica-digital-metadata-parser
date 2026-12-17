@@ -132,12 +132,12 @@ if urns_file and "FILE-URN" in urns_df.columns:
 
         with col_prev:
             st.markdown("<br><br><br><br><br><br>", unsafe_allow_html=True)
-            if st.button("⬅️") and st.session_state.image_index > 0:
+            if st.button("⬅️", width="stretch") and st.session_state.image_index > 0:
                 st.session_state.image_index -= 1
 
         with col_next:
             st.markdown("<br><br><br><br><br><br>", unsafe_allow_html=True)
-            if st.button("➡️") and st.session_state.image_index < len(urns_df) - 1:
+            if st.button("➡️", width="stretch") and st.session_state.image_index < len(urns_df) - 1:
                 st.session_state.image_index += 1
 
         # refresh row after any button click
@@ -147,7 +147,7 @@ if urns_file and "FILE-URN" in urns_df.columns:
 
         with col_img:
             try:
-                st.image(row["image_url"])
+                st.image(row["image_url"], width="stretch")
             except Exception as e:
                 st.warning(f"**Could not load image for URN {row['FILE-URN']}: {e}**")
 
