@@ -278,6 +278,23 @@ if urns_file and desc_file:
             if urns_missing_keys:
                 st.write(f"Descriptive Metadata not in URNs: {list(urns_missing_keys)}")
 
+        # join: line up desc metadata with URNs rows by match field (one output row per URN row, in URNs order)
+        desc_keyed = desc_df.copy()
+        desc_keyed["_match_key"] = desc_keyed[desc_key_col].astype(str).str.strip()
+        desc_dup_keys = desc_keyed.loc[desc_keyed["_match_key"].duplicated(), "_match_key"].unique().tolist()
+        if desc_dup_keys:
+            st.warning(f"**Duplicate Match Field values in Descriptive Metadata; first row used for each: {desc_dup_keys}**")
+        desc_keyed = desc_keyed.drop_duplicates(subset="_match_key", keep="first")
+        urn_key_series = urns_df[urns_key_col].astype(str).str.strip()
+        desc_df = (
+            pd.DataFrame({"_match_key": urn_key_series})
+            .merge(desc_keyed, on="_match_key", how="left")
+            .drop(columns="_match_key")
+            .reset_index(drop=True)
+        )
+        if desc_missing_keys:
+            st.warning("**URN rows with no matching Descriptive Metadata will have blank title, note, and country, and default dates.**")
+
         # allow override (TBD)
         #override = st.checkbox("Override mismatch warning and proceed")
         #if override:
