@@ -1,16 +1,92 @@
 import streamlit as st
 import pandas as pd
 import io
+import re
+import datetime
+import hashlib
+from pathlib import Path
 from openpyxl.styles import Border, Side, Alignment
+
+from file_import import (
+    ENCODINGS, OBJECT_OSN_COL, as_text, SEPARATORS, TEXT_EXTENSIONS, UPLOAD_TYPES, ImportErrorMessage,
+    first_present, guess_header_row, guess_sheet, prepare_drs_export, preview_rows, read_sheets, to_table,
+)
 
 st.set_page_config(page_title="JDMP Reduced", layout="centered")
 
 st.title("Judaica Digital Metadata Parser (Reduced Version)")
 st.header("Exporting SharedShelf templates with selected columns only")
 
+# column names that mark the header row (lowercase), used to pick the default worksheet and header row
+URNS_HINTS = {"file-urn", "delivery urn", "owner supplied name", "obj-osn", "file-osn"}
+DESC_HINTS = {"filename", "title"}
+
+
+def pick_table(uploaded, prefix, hints):
+    """Worksheet, header row, and preview for an uploaded file (as in Library Catalog ISBN Search).
+    Returns the chosen table, or None if the file cannot be read."""
+    contents = uploaded.getvalue()
+    file_hash = hashlib.sha256(contents).hexdigest()[:16]
+    encoding, delimiter = "Auto", "Auto"
+    if Path(uploaded.name).suffix.lower() in TEXT_EXTENSIONS:
+        with st.expander("Text file options (change these if the preview looks wrong)"):
+            encoding = ENCODINGS[st.selectbox("Text encoding", list(ENCODINGS), key=f"{prefix}:enc:{file_hash}")]
+            delimiter = SEPARATORS[st.selectbox("Column separator", list(SEPARATORS), key=f"{prefix}:sep:{file_hash}")]
+    try:
+        sheets, warnings = read_sheets(uploaded.name, contents, encoding, delimiter)
+    except ImportErrorMessage as e:
+        st.error(str(e))
+        return None
+    for warning in warnings:
+        st.warning(warning)
+
+    sheet_names = list(sheets)
+    sheet_name = st.selectbox("Worksheet", sheet_names, index=guess_sheet(sheets, hints),
+                              key=f"{prefix}:sheet:{file_hash}")
+    grid = sheets[sheet_name]
+    if grid.empty:
+        st.error("This worksheet is empty. Choose another worksheet.")
+        return None
+    header_choices = list(range(1, min(5, len(grid)) + 1))
+    header_row = st.selectbox("Header row (column names)", header_choices,
+                              index=guess_header_row(grid, hints) - 1,
+                              key=f"{prefix}:header:{file_hash}:{sheet_name}",
+                              help="Rows above it are ignored; rows below it are read as data.")
+    with st.expander("Preview the first rows"):
+        st.dataframe(preview_rows(grid), hide_index=True)
+        if grid.shape[1] > 12:
+            st.caption("The preview shows columns A–L. All columns are available below.")
+    table = to_table(grid, header_row)
+    if table.empty:
+        st.error("No data found below the header row. Check the worksheet and header row.")
+        return None
+    return table
+
+
 # --- upload files ---
-urns_file = st.file_uploader("**Upload URNs Excel**", type=["xlsx"])
-desc_file = st.file_uploader("**Upload Descriptive Metadata Excel**", type=["xlsx"])
+urns_file = st.file_uploader("**Upload URNs file from DRS** (Excel, CSV, or TXT)", type=UPLOAD_TYPES)
+desc_file = st.file_uploader("**Upload Descriptive Metadata** (Excel, CSV, or TXT)", type=UPLOAD_TYPES)
+
+# every template column the app fills in; the template must have all of them
+TEMPLATE_COLUMNS = [
+    "SSID", "File Count", "Repository[34349]", "Image Repository[34365]",
+    "Send To Harvard[34382]", "In House Use Only[34383]", "Export Only In Group[34411]",
+    "Filename",
+    "Repository Classification Number[34364]", "Image Classification Number[34369]", "Repository Number[2560412]",
+    "Title[34338]",
+    "Date Description[34341]", "ARTstor Earliest Date[34342]", "ARTstor Latest Date[34343]",
+    "Earliest Date[2560433]", "Latest Date[2560435]",
+    "Materials/Techniques[34345]", "Work Type[34348]", "Materials Techniques Note[2560408]",
+    "Description[34357]",
+    "Creator[34336]", "Subject[34358]",
+    "Culture[34337]",
+    "Artstor Country[34356]",
+    "Rights[34363]", "Rights/Access Information[2560402]",
+    "Notes[2560400]",
+]
+
+# problems with the template or crediting table are shown outside the (collapsed) expander
+setup_errors = []
 
 with st.expander("**📤 Optional Uploads (click to expand)**"):
     template_file = st.file_uploader("Upload SharedShelf Template Excel (optional - if none uploaded, will use default SharedShelf template)", type=["xlsx"])
@@ -24,17 +100,24 @@ with st.expander("**📤 Optional Uploads (click to expand)**"):
     if template_file: # if user uploads a new template
         try:
             template_df = pd.read_excel(template_file)
-            st.success(f"Custom Template loaded: {template_df.shape[1]} columns detected")
+            st.caption(f"Custom template loaded: {template_df.shape[1]} columns.")
         except Exception as e:
-            st.error(f"**Could not read the uploaded Template: {e}**")
+            setup_errors.append(f"Could not read the uploaded template: {e}")
             template_df = None
     else: # fallback to default stored template
         try:
             template_df = load_template("SharedShelf Template.xlsx")
-            #st.info("No template uploaded. Using default SharedShelf template.")
-            st.success(f"Default SharedShelf Template: {template_df.shape[1]} columns detected")
+            st.caption(f"Using the default SharedShelf template ({template_df.shape[1]} columns).")
         except Exception as e:
-            st.error(f"**Default Template not found or unreadable: {e}**")
+            setup_errors.append(f"Default template not found or unreadable: {e}")
+            template_df = None
+
+    if template_df is not None:
+        missing_template_cols = [c for c in TEMPLATE_COLUMNS if c not in template_df.columns]
+        if missing_template_cols:
+            setup_errors.append("The template is missing these columns, so it cannot be filled in: "
+                                + ", ".join(missing_template_cols)
+                                + ". Upload the standard SharedShelf template, or remove the uploaded one.")
             template_df = None
 
 # --- crediting file handling ---
@@ -42,71 +125,98 @@ with st.expander("**📤 Optional Uploads (click to expand)**"):
 
     @st.cache_data
     def load_crediting_table(path):
-        # read first two columns only and normalize
-        df = pd.read_excel(path)
+        # read first two columns only and normalize; blank cells become "" (not "nan")
+        df = pd.read_excel(path, dtype=object)
         df = df.iloc[:, :2].copy()
         df.columns = ["source", "notes"]
-        df["source"] = df["source"].astype(str).str.strip()
-        df["notes"] = df["notes"].astype(str).fillna("").str.strip()
-        df = df.dropna(subset=["source"])
+        df["source"] = as_text(df["source"])
+        df["notes"] = as_text(df["notes"])
+        df = df[df["source"] != ""].reset_index(drop=True)
         return df
 
     if crediting_file:  # if user uploads a new table
         try:
             crediting_df = load_crediting_table(crediting_file)
-            st.success(f"Custom Crediting-Notes Translation Table loaded: {len(crediting_df)} sources")
+            st.caption(f"Custom crediting table loaded: {len(crediting_df)} sources.")
         except Exception as e:
-            st.error(f"**Could not read the uploaded file: {e}**")
+            setup_errors.append(f"Could not read the uploaded crediting table: {e}")
             crediting_df = None
     else:  # fallback to default table
         try:
             crediting_df = load_crediting_table("Notes-Crediting - Translation Table - Column DB.xlsx")
-            st.success(f"Default Crediting-Notes Translation Table: {len(crediting_df)} sources")
+            st.caption(f"Using the default crediting table ({len(crediting_df)} sources).")
         except Exception as e:
-            st.error(f"**Default file not found or unreadable: {e}**")
+            setup_errors.append(f"Default crediting table not found or unreadable: {e}")
             crediting_df = None
+
+for message in setup_errors:
+    st.error(message)
 
 # --- URNs file handling ---
 missing_selections = []
 
+urn_col = None
 if urns_file:
-    urns_df = pd.read_excel(urns_file)
     st.divider()
     st.subheader("URNs")
+    urns_df = pick_table(urns_file, "urns", URNS_HINTS)
+    if urns_df is None:
+        st.stop()
 
-    # drop rows with NaN or blank FILE-URN
-    if "FILE-URN" in urns_df.columns:
-        urns_df = urns_df.dropna(subset=["FILE-URN"]).copy()
-        urns_df = urns_df[(urns_df["FILE-URN"].astype(str).str.strip() != "")].reset_index(drop=True)
-        st.success(f"Cleaned URNs: {len(urns_df)} rows remaining")
-    else:
-        st.error("**Column 'FILE-URN' not found in URNs file.**")
+    # newer DRS exports: keep the file (image) rows and add each image's Object OSN
+    urns_df, object_count = prepare_drs_export(urns_df)
 
     urns_cols = urns_df.columns.tolist()
     urns_cols_with_none = [None] + urns_cols
 
-    # match field & default column
-    urns_default_col = "FILE-OSN"
-    urns_default_idx = urns_cols_with_none.index(urns_default_col) if urns_default_col in urns_cols_with_none else 0
-    urns_key_col = st.selectbox(
-        "**Select Match Field from URNs Spreadsheet (default: FILE-OSN)**",
+    def default_index(candidates):
+        col = first_present(urns_cols, candidates)
+        return urns_cols_with_none.index(col) if col else 0
+
+    # URN column (older exports: FILE-URN; newer exports: Delivery URN)
+    urn_col = st.selectbox(
+        "**Select URN Column from URNs Spreadsheet**",
         urns_cols_with_none,
-        index=urns_default_idx
+        index=default_index(["FILE-URN", "Delivery URN"]),
+        help="The image's delivery URN (URN-3:FHCL.JUD:...). Becomes the Filename (drs:URN).",
     )
 
+    # match field & default column (the item ID that also appears in the descriptive metadata)
+    urns_key_col = st.selectbox(
+        "**Select Match Field from URNs Spreadsheet**",
+        urns_cols_with_none,
+        index=default_index([OBJECT_OSN_COL, "FILE-OSN"]),
+    )
+
+    # classification number (object ID)
+    urns_class_col = st.selectbox(
+        "**Select Classification Number Column from URNs Spreadsheet**",
+        urns_cols_with_none,
+        index=default_index([OBJECT_OSN_COL, "OBJ-OSN"]),
+        help="The object's ID (OSN). Used for Repository/Image Classification Number and Repository Number.",
+    )
+
+    # drop rows with a blank URN (e.g., METS .xml rows in older exports)
+    if urn_col is not None:
+        urns_df = urns_df.copy()
+        urns_df[urn_col] = as_text(urns_df[urn_col])
+        urns_df = urns_df[urns_df[urn_col] != ""].reset_index(drop=True)
+        if object_count is not None:
+            st.success(f"{len(urns_df)} images found (from {object_count} objects)")
+        else:
+            st.success(f"{len(urns_df)} images found")
+
+    if urn_col is None:
+        missing_selections.append("URN Column")
     if urns_key_col is None:
         missing_selections.append("Match Field for URNs Spreadsheet")
+    if urns_class_col is None:
+        missing_selections.append("Classification Number Column")
 
 # --- URNs image preview utility ---
-if urns_file and "FILE-URN" in urns_df.columns:
+if urns_file and urn_col is not None and len(urns_df) > 0:
     with st.expander("🖼️ Preview URN Images (click to expand)"):
-        urns_df["FILE-URN"] = urns_df["FILE-URN"].astype(str).str.strip()
-        urns_df["image_url"] = "http://nrs.harvard.edu/" + urns_df["FILE-URN"] + "?"
-        st.success(f"{len(urns_df)} URNs processed. Preview associated images below.")
-
-        if len(urns_df) == 0:
-            st.warning("**No rows to preview after cleaning.**")
-            st.stop()
+        urns_df["image_url"] = "https://nrs.harvard.edu/" + urns_df[urn_col] + "?"
 
         # keep session index valid and in sync
         if "image_index" not in st.session_state:
@@ -118,7 +228,7 @@ if urns_file and "FILE-URN" in urns_df.columns:
 
         st.markdown(f"[Open in browser (if no image below, click to log in)]({row['image_url']})")
         st.markdown(f"**Image {idx + 1} of {len(urns_df)}**")
-        st.markdown(f"**URN:** {row['FILE-URN']}")
+        st.markdown(f"**URN:** {row[urn_col]}")
 
         # numeric jump box (1-based for users)
         jump_val = st.number_input(
@@ -156,22 +266,30 @@ if urns_file and "FILE-URN" in urns_df.columns:
             try:
                 st.image(row["image_url"])
             except Exception as e:
-                st.warning(f"**Could not load image for URN {row['FILE-URN']}: {e}**")
+                st.warning(f"**Could not load image for URN {row[urn_col]}: {e}**")
 
 # --- descriptive metadata file handling (relevant selections included) ---
 if desc_file:
-    desc_df = pd.read_excel(desc_file)
     st.divider()
     st.subheader("Descriptive Metadata")
+    desc_df = pick_table(desc_file, "desc", DESC_HINTS)
+    if desc_df is None:
+        st.stop()
 
     desc_cols = desc_df.columns.tolist()
     desc_cols_with_none = [None] + desc_cols
 
     # match field & default column
-    desc_default_col = "FileName"
-    desc_default_idx = desc_cols_with_none.index(desc_default_col) if desc_default_col in desc_cols_with_none else 0
+    # default: FileName, else the column sharing the most values with the URNs match field
+    desc_default_col = first_present(desc_cols, ["FileName"])
+    if desc_default_col is None and urns_file and urns_key_col is not None:
+        urn_key_values = set(as_text(urns_df[urns_key_col])) - {""}
+        overlaps = {c: as_text(desc_df[c]).isin(urn_key_values).sum() for c in desc_cols}
+        best = max(overlaps, key=overlaps.get, default=None)
+        desc_default_col = best if best is not None and overlaps[best] > 0 else None
+    desc_default_idx = desc_cols_with_none.index(desc_default_col) if desc_default_col else 0
     desc_key_col = st.selectbox(
-        "**Select Match Field from Desc Metadata Spreadsheet (default: FileName)**",
+        "**Select Match Field from Desc Metadata Spreadsheet**",
         desc_cols_with_none,
         index=desc_default_idx
     )
@@ -215,6 +333,10 @@ if desc_file:
         missing_selections.append("End Date Column")
     if desc_source_type is None:
         missing_selections.append("Source for General Note")
+    elif desc_source_type == "Descriptive Metadata Column" and desc_note_col is None:
+        missing_selections.append("Note Column")
+    elif desc_source_type == "OTHER" and not desc_source_text.strip():
+        missing_selections.append("Custom General Note text")
 
 # --- template-related selections ---
 if urns_file and desc_file and template_df is not None:
@@ -243,69 +365,99 @@ if urns_file and desc_file and template_df is not None:
 
         if template_credit_type and template_credit_type != "OTHER":
             credit_df_notes = crediting_df.loc[crediting_df["source"] == template_credit_type, "notes"]
-            template_credit_text = next((t for t in credit_df_notes if t and t.strip()), "")
+            template_credit_text = next((t for t in credit_df_notes if t), "")
             if not template_credit_text:
-                st.warning("**Selected source has no corresponding note in the table.**")
+                st.warning("This source has no crediting note in the table. Choose another source, "
+                           "or choose OTHER and enter the note.")
         elif template_credit_type == "OTHER":
             template_credit_text = st.text_area("Enter Custom Crediting Information")
     else:
-        st.error("**No valid Crediting-Notes Traslation Table available. Upload one or include the default file in the app repo.**")
+        st.error("No crediting table is available. Upload one under Optional Uploads, "
+                 "or include the default file in the app repo.")
 
     # check if user made all required selections
     if template_rights_type is None:
         missing_selections.append("Source for Rights")
+    elif not template_rights_text.strip():
+        missing_selections.append("Custom Copyright Information text")
     if template_credit_type is None:
         missing_selections.append("Source for Crediting")
+    elif not template_credit_text.strip():
+        missing_selections.append("Crediting Note text")
 
-# --- validation ---
+# --- validation + matching (by match field) ---
+def preview_list(values, limit=20):
+    """Up to `limit` IDs for a message, e.g. "JPHP_457_1, JPHP_457_2, ... (25 in all)"."""
+    values = sorted({v if v else "(blank)" for v in values})
+    shown = ", ".join(values[:limit])
+    return shown + (f", ... ({len(values)} in all)" if len(values) > limit else "")
+
+
+ready_to_fill = False
 if urns_file and desc_file:
-    if urns_key_col is not None and desc_key_col is not None:
-        urn_keys = set(urns_df[urns_key_col].astype(str).str.strip())
-        desc_keys = set(desc_df[desc_key_col].astype(str).str.strip())
+    if urn_col is not None and urns_key_col is not None and desc_key_col is not None:
+        urn_key_series = as_text(urns_df[urns_key_col])
+        desc_key_series = as_text(desc_df[desc_key_col])
+        urn_keys = set(urn_key_series)
+        desc_keys = set(desc_key_series) - {""}
 
-        # check row count
-        if len(urns_df) != len(desc_df):
-            st.warning(f"**Row count mismatch! URNs: {len(urns_df)}, Descriptive Metadata: {len(desc_df)}**")
-
-        # check key sets
+        # row counts can differ: one metadata row may cover several images,
+        # and one metadata file may cover several batches
         desc_missing_keys = urn_keys - desc_keys
         urns_missing_keys = desc_keys - urn_keys
 
-        if desc_missing_keys or urns_missing_keys:
-            st.warning("**Key mismatch detected!**")
-            if desc_missing_keys:
-                st.write(f"URNs not in Descriptive Metadata: {list(desc_missing_keys)}")
-            if urns_missing_keys:
-                st.write(f"Descriptive Metadata not in URNs: {list(urns_missing_keys)}")
+        if desc_missing_keys:
+            st.warning(f"Key mismatch detected: {len(desc_missing_keys)} item(s) in the URNs file have no "
+                       f"descriptive metadata: {preview_list(desc_missing_keys)}. Their images get a blank "
+                       "title, note, and country, and the default dates.")
+        if urns_missing_keys:
+            st.caption(f"{len(urns_missing_keys)} descriptive metadata row(s) are not in this URNs file "
+                       "and will be left out (fine if the metadata covers several batches).")
 
         # join: line up desc metadata with URNs rows by match field (one output row per URN row, in URNs order)
-        desc_keyed = desc_df.copy()
-        desc_keyed["_match_key"] = desc_keyed[desc_key_col].astype(str).str.strip()
-        desc_dup_keys = desc_keyed.loc[desc_keyed["_match_key"].duplicated(), "_match_key"].unique().tolist()
+        desc_keyed = desc_df.assign(__jdmp_key=desc_key_series)
+        desc_keyed = desc_keyed[desc_keyed["__jdmp_key"] != ""]
+        desc_dup_keys = desc_keyed.loc[desc_keyed["__jdmp_key"].duplicated(), "__jdmp_key"].unique().tolist()
         if desc_dup_keys:
-            st.warning(f"**Duplicate Match Field values in Descriptive Metadata; first row used for each: {desc_dup_keys}**")
-        desc_keyed = desc_keyed.drop_duplicates(subset="_match_key", keep="first")
-        urn_key_series = urns_df[urns_key_col].astype(str).str.strip()
+            st.warning(f"Duplicate match field values in the descriptive metadata; the first row is used for each: "
+                       f"{preview_list(desc_dup_keys)}")
+        desc_keyed = desc_keyed.drop_duplicates(subset="__jdmp_key", keep="first")
         desc_df = (
-            pd.DataFrame({"_match_key": urn_key_series})
-            .merge(desc_keyed, on="_match_key", how="left")
-            .drop(columns="_match_key")
+            pd.DataFrame({"__jdmp_key": urn_key_series})
+            .merge(desc_keyed, on="__jdmp_key", how="left")
+            .drop(columns="__jdmp_key")
             .reset_index(drop=True)
         )
-        if desc_missing_keys:
-            st.warning("**URN rows with no matching Descriptive Metadata will have blank title, note, and country, and default dates.**")
-
-        # allow override (TBD)
-        #override = st.checkbox("Override mismatch warning and proceed")
-        #if override:
-        #    st.success("Override enabled: You can proceed to populate the template")
-
+        ready_to_fill = template_df is not None
     else:
-        st.info("Please select Match Fields for validation to run.")
+        st.info("Choose the URN column and both match fields to fill in the template.")
 
 # --- template population pipeline ---
-if urns_file and desc_file and template_df is not None:
+COLLECTION_REGIONS = {"Israel": "Israel", "World Judaica": "Judaica"}
+COLLECTION_TYPES = {"Posters": "Poster", "Ephemera": "Ephemera", "Memorabilia": "Realia", "Photographs": "Photograph"}
+WORK_TYPES = {"Posters": "posters", "Ephemera": "ephemera", "Memorabilia": "", "Photographs": "photographs"}
+FALLBACK_START_YEAR = 1900
+FALLBACK_END_YEAR = datetime.date.today().year
+YEAR_IN_TEXT = re.compile(r"(?<!\d)(\d{4})(?!\d)")
+
+
+def parse_year(text):
+    """Return (year or None, exact). Exact means the cell is just a year, like 1934."""
+    if text == "":
+        return None, True
+    if re.fullmatch(r"\d{3,4}", text):
+        return int(text), True
+    found = YEAR_IN_TEXT.search(text)  # e.g. "1840s?", "ca. 1900", "1995-05-01"
+    return (int(found.group(1)), False) if found else (None, False)
+
+
+template_export = None
+if ready_to_fill:
+    st.divider()
     st.subheader("Populated SharedShelf Template")
+
+    def ids_at(positions):
+        return preview_list(urn_key_series.iloc[positions])
 
     # initialize blank template aligned to URNs row count
     target_rows = len(urns_df)
@@ -313,244 +465,136 @@ if urns_file and desc_file and template_df is not None:
     template_out = template_out.reindex(range(target_rows)).reset_index(drop=True)
 
     # category 1: template population - standard fixed values
-    try:
-        template_out.loc[:, "SSID"] = "NEW"
-        template_out.loc[:, "File Count"] = 1
-        template_out.loc[:, "Repository[34349]"] = "Judaica Division, Widener Library"
-        template_out.loc[:, "Image Repository[34365]"] = "Judaica Division, Widener Library"
-        template_out.loc[:, "Send To Harvard[34382]"] = True
-        template_out.loc[:, "In House Use Only[34383]"] = False
-        template_out.loc[:, "Export Only In Group[34411]"] = False
-        
-        template_fixed_val_cols = ["SSID", "File Count", "Repository[34349]", "Image Repository[34365]",
-                          "Send To Harvard[34382]", "In House Use Only[34383]", "Export Only In Group[34411]"]
-    except KeyError as e:
-        st.error(f"**Template missing expected column(s) for fixed value population: {e}**")
+    template_out.loc[:, "SSID"] = "NEW"
+    template_out.loc[:, "File Count"] = 1
+    template_out.loc[:, "Repository[34349]"] = "Judaica Division, Widener Library"
+    template_out.loc[:, "Image Repository[34365]"] = "Judaica Division, Widener Library"
+    template_out.loc[:, "Send To Harvard[34382]"] = True
+    template_out.loc[:, "In House Use Only[34383]"] = False
+    template_out.loc[:, "Export Only In Group[34411]"] = False
 
-    # category 2: URNs value population - FILE-URN + FILE-OSN
-    try:
-        template_out.loc[:, "Filename"] = "drs:" + urns_df["FILE-URN"].astype(str).str.strip()
-
-        urns_df["FILE-OSN_transformed"] = urns_df["OBJ-OSN"].astype(str).str.upper().str.replace("_", "", n=1)
-        template_out.loc[:, "Repository Classification Number[34364]"] = urns_df["FILE-OSN_transformed"]
-        template_out.loc[:, "Image Classification Number[34369]"] = urns_df["FILE-OSN_transformed"]
-        template_out.loc[:, "Repository Number[2560412]"] = urns_df["FILE-OSN_transformed"] + " (classification)"
-
-        template_urns_cols = ["Filename", "Repository Classification Number[34364]", "Image Classification Number[34369]",
-                              "Repository Number[2560412]"]
-    except KeyError as e:
-        st.error(f"**Template missing expected column(s) for URN-related population: {e}**")
+    # category 2: URNs value population - URN + classification number (object ID)
+    template_out.loc[:, "Filename"] = ("drs:" + urns_df[urn_col]).values
+    if urns_class_col is not None:
+        class_numbers = as_text(urns_df[urns_class_col]).str.upper().str.replace("_", "", n=1)
+        template_out.loc[:, "Repository Classification Number[34364]"] = class_numbers.values
+        template_out.loc[:, "Image Classification Number[34369]"] = class_numbers.values
+        template_out.loc[:, "Repository Number[2560412]"] = (class_numbers + " (classification)").where(class_numbers != "", "").values
+        if (class_numbers == "").any():
+            st.warning(f"No classification number for: {ids_at(list((class_numbers == '').to_numpy().nonzero()[0]))}")
 
     # category 3-1: descriptive metadata population - start/end dates
     if desc_start_date_col is not None and desc_end_date_col is not None:
-        start = pd.to_numeric(desc_df[desc_start_date_col], errors="coerce")
-        end   = pd.to_numeric(desc_df[desc_end_date_col], errors="coerce")
+        start_texts = as_text(desc_df[desc_start_date_col])
+        end_texts = as_text(desc_df[desc_end_date_col])
         template_date_cols = ["Date Description[34341]", "ARTstor Earliest Date[34342]", "ARTstor Latest Date[34343]",
                               "Earliest Date[2560433]", "Latest Date[2560435]"]
 
-        def assign_dates(start, end, template_date_warnings):
-            if pd.notna(start) and pd.notna(end) and (start != end):  # both present & different
+        date_values = []
+        date_cases = {"later": [], "no_start": [], "none": [], "approx": [], "unreadable": []}
+        for i, (start_text, end_text) in enumerate(zip(start_texts, end_texts)):
+            start, start_exact = parse_year(start_text)
+            end, end_exact = parse_year(end_text)
+            if (start_text and start is None) or (end_text and end is None):
+                date_cases["unreadable"].append(i)
+            elif not (start_exact and end_exact):
+                date_cases["approx"].append(i)
+            if start is not None and end is not None:  # both present
                 if start > end:
-                    template_date_warnings.add("**One or more rows have Start Date later than End Date; Start Date used as default.**")
-                    return int(start), int(start), int(start), int(start), int(start)
-                return f"{int(start)}-{int(end)}", int(start), int(end), int(start), int(end)
-            elif pd.notna(start) and pd.notna(end) and (start == end):  # both present & identical
-                return int(start), int(start), int(end), int(start), int(end)
-            elif pd.notna(start) and pd.isna(end):  # start present, end blank
-                return int(start), int(start), int(start), int(start), int(start)
-            elif pd.isna(start) and pd.notna(end):  # start blank, end present
-                template_date_warnings.add("**One or more rows have blank Start Date; End Date used as default.**")
-                return int(end), int(end), int(end), int(end), int(end)
+                    date_cases["later"].append(i)
+                    date_values.append((str(start), start, start, start, start))
+                elif start == end:
+                    date_values.append((str(start), start, end, start, end))
+                else:
+                    date_values.append((f"{start}-{end}", start, end, start, end))
+            elif start is not None:  # start present, end blank
+                date_values.append((str(start), start, start, start, start))
+            elif end is not None:  # start blank, end present
+                date_cases["no_start"].append(i)
+                date_values.append((str(end), end, end, end, end))
             else:  # both blank
-                template_date_warnings.add("**One or more rows have both Start and End Dates missing; defaulted to 1900–2025.**")
-                return "1900-2025", 1900, 2025, 1900, 2025
-        
-        template_date_warnings = set()  # avoid duplicated warnings
-        date_values = [assign_dates(s, e, template_date_warnings) for s, e in zip(start, end)]
+                date_cases["none"].append(i)
+                date_values.append((f"{FALLBACK_START_YEAR}-{FALLBACK_END_YEAR}", FALLBACK_START_YEAR,
+                                    FALLBACK_END_YEAR, FALLBACK_START_YEAR, FALLBACK_END_YEAR))
 
-        for msg in template_date_warnings:
-            st.warning(msg)
+        date_messages = {
+            "unreadable": "No year found in the date, so it was treated as blank",
+            "approx": "Year taken from a longer date (such as \"1840s?\" or \"ca. 1900\"); please check",
+            "later": "Start date is later than end date; start date used",
+            "no_start": "No start date; end date used",
+            "none": f"No start or end date; defaulted to {FALLBACK_START_YEAR}–{FALLBACK_END_YEAR}",
+        }
+        for case, message in date_messages.items():
+            if date_cases[case]:
+                st.warning(f"{message}: {ids_at(date_cases[case])}")
 
         date_df = pd.DataFrame(date_values, columns=template_date_cols)
         for col in date_df.columns:
-            try:
-                template_out[col] = date_df[col]
-            except KeyError as e:
-                st.error(f"**Template missing expected column(s) for Start/End Date Population: {e}**")
+            template_out[col] = date_df[col].values
 
     # category 3-2: descriptive metadata population - title
-    if (desc_title_col and metadata_type and cataloging_type) is not None:
-        if desc_title_col not in desc_df.columns:
-            st.error("**Selected Title column not found in Descriptive Metadata.**")
-            #st.stop()
-        
-        titles = desc_df[desc_title_col].astype(str).str.strip()
-
+    if desc_title_col is not None and metadata_type is not None:
+        titles = as_text(desc_df[desc_title_col])
+        populated_titles = None
         if cataloging_type == "Full Cataloging":
             populated_titles = titles
-
-        if cataloging_type == "Provisional Records" and geographic_type == "Israel":
-            if metadata_type == "Posters":
-                populated_titles = "Israel Poster Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            if metadata_type == "Ephemera":
-                populated_titles = "Israel Ephemera Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            if metadata_type == "Memorabilia":
-                populated_titles = "Israel Realia Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            if metadata_type == "Photographs":
-                populated_titles = "Israel Photograph Collection - " + titles + " [CATALOGING IN PROCESS.]"
-        
-        if cataloging_type == "Provisional Records" and geographic_type == "World Judaica":
-            if metadata_type == "Posters":
-                populated_titles = "Judaica Poster Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            if metadata_type == "Ephemera":
-                populated_titles = "Judaica Ephemera Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            if metadata_type == "Memorabilia":
-                populated_titles = "Judaica Realia Collection - " + titles + " [CATALOGING IN PROCESS.]"
-            if metadata_type == "Photographs":
-                populated_titles = "Judaica Photograph Collection - " + titles + " [CATALOGING IN PROCESS.]"
-
-        try:
-            template_out.loc[:, "Title[34338]"] = populated_titles
-        except KeyError as e:
-            st.error(f"**Template missing expected column for Title population: {e}**")
+        elif geographic_type is not None:  # provisional records need the geographic type for the collection name
+            prefix = f"{COLLECTION_REGIONS[geographic_type]} {COLLECTION_TYPES[metadata_type]} Collection - "
+            populated_titles = (prefix + titles + " [CATALOGING IN PROCESS.]").where(titles != "", "")
+        if populated_titles is not None:
+            template_out.loc[:, "Title[34338]"] = populated_titles.values
+        blank_titles = (titles == "").to_numpy().nonzero()[0]
+        if len(blank_titles):
+            st.warning(f"No title, so Title is left blank: {ids_at(list(blank_titles))}")
 
     # category 3-3: descriptive metadata population - metadata type-related
     if metadata_type is not None:
-        if metadata_type == "Posters":
-            try:
-                #template_out.loc[:, "Creator[34336]"] = ""
-                template_out.loc[:, "Materials/Techniques[34345]"] = "posters"
-                template_out.loc[:, "Work Type[34348]"] = "posters"
-                template_out.loc[:, "Materials Techniques Note[2560408]"] = "posters"
-
-                template_meta_type_cols = ["Creator[34336]", "Materials/Techniques[34345]", "Work Type[34348]", "Materials Techniques Note[2560408]"]
-            except KeyError as e:
-                st.error(f"**Template missing expected column(s) for Metadata Type-related population: {e}**")
-        
-        if metadata_type == "Ephemera":
-            try:
-                #template_out.loc[:, "Creator[34336]"] = ""
-                template_out.loc[:, "Materials/Techniques[34345]"] = "ephemera"
-                template_out.loc[:, "Work Type[34348]"] = "ephemera"
-                template_out.loc[:, "Materials Techniques Note[2560408]"] = "ephemera"
-
-                template_meta_type_cols = ["Creator[34336]", "Materials/Techniques[34345]", "Work Type[34348]", "Materials Techniques Note[2560408]"]
-            except KeyError as e:
-                st.error(f"**Template missing expected column(s) for Metadata Type-related population: {e}**")
-        
-        if metadata_type == "Memorabilia":
-            try:
-                template_out.loc[:, "Creator[34336]"] = ""
-                template_out.loc[:, "Materials/Techniques[34345]"] = ""
-                template_out.loc[:, "Work Type[34348]"] = ""
-                template_out.loc[:, "Materials Techniques Note[2560408]"] = ""
-
-                template_meta_type_cols = ["Creator[34336]", "Materials/Techniques[34345]", "Work Type[34348]", "Materials Techniques Note[2560408]"]
-            except KeyError as e:
-                st.error(f"**Template missing expected column(s) for Metadata Type-related population: {e}**")
-        
-        if metadata_type == "Photographs":
-            try:
-                template_out.loc[:, "Creator[34336]"] = ""
-                template_out.loc[:, "Materials/Techniques[34345]"] = "photographs"
-                template_out.loc[:, "Work Type[34348]"] = "photographs"
-                template_out.loc[:, "Materials Techniques Note[2560408]"] = "photographs"
-
-                template_meta_type_cols = ["Creator[34336]", "Materials/Techniques[34345]", "Work Type[34348]", "Materials Techniques Note[2560408]"]
-            except KeyError as e:
-                st.error(f"**Template missing expected column(s) for Metadata Type-related population: {e}**")
+        if metadata_type in ("Memorabilia", "Photographs"):
+            template_out.loc[:, "Creator[34336]"] = ""
+        for col in ["Materials/Techniques[34345]", "Work Type[34348]", "Materials Techniques Note[2560408]"]:
+            template_out.loc[:, col] = WORK_TYPES[metadata_type]
 
     # category 3-4: descriptive metadata population - general note
-    if "Description[34357]" in template_out.columns:
-        if desc_source_type is not None:
-            if desc_source_type == "Descriptive Metadata Column" and desc_note_col:
-                template_out.loc[:, "Description[34357]"] = desc_df[desc_note_col].astype(str).str.strip()
-            elif desc_source_type == "NO GENERAL NOTE":
-                template_out.loc[:, "Description[34357]"] = ""
-            elif desc_source_type == "OTHER" and desc_source_text:
-                template_out.loc[:, "Description[34357]"] = desc_source_text
-            else:
-                st.warning("**Please select a valid General Note source or text.**")
-    else:
-        st.error("**Template missing expected column for General Note population: 'Description[34357]'**")
+    if desc_source_type == "Descriptive Metadata Column" and desc_note_col:
+        template_out.loc[:, "Description[34357]"] = as_text(desc_df[desc_note_col]).values
+    elif desc_source_type == "NO GENERAL NOTE":
+        template_out.loc[:, "Description[34357]"] = ""
+    elif desc_source_type == "OTHER" and desc_source_text.strip():
+        template_out.loc[:, "Description[34357]"] = desc_source_text.strip()
 
     # category 3-5: descriptive metadata population - culture
-    if "Culture[34337]" in template_out.columns:
-        if geographic_type is not None:
-            if geographic_type == "Israel":
-                template_out.loc[:, "Culture[34337]"] = "Israeli"
-            elif geographic_type == "World Judaica":
-                template_out.loc[:, "Culture[34337]"] = "Jewish"
-    else:
-        st.error("**Template missing expected column for Culture Type population: 'Culture[34337]'**")
+    if geographic_type == "Israel":
+        template_out.loc[:, "Culture[34337]"] = "Israeli"
+    elif geographic_type == "World Judaica":
+        template_out.loc[:, "Culture[34337]"] = "Jewish"
 
     # category 3-6: descriptive metadata population - artstor country
-    if "Artstor Country[34356]" in template_out.columns:
-        if geographic_type is not None:
-            if geographic_type == "Israel":
-                template_out.loc[:, "Artstor Country[34356]"] = "Israel"
-            elif geographic_type == "World Judaica" and artstor_country_col is not None:
-                template_out.loc[:, "Artstor Country[34356]"] = desc_df[artstor_country_col].astype(str).str.strip()
-    else:
-        st.error("**Template missing expected column for Country Information population: 'Artstor Country[34356]'**")
+    if geographic_type == "Israel":
+        template_out.loc[:, "Artstor Country[34356]"] = "Israel"
+    elif geographic_type == "World Judaica" and artstor_country_col is not None:
+        countries = as_text(desc_df[artstor_country_col])
+        template_out.loc[:, "Artstor Country[34356]"] = countries.values
+        blank_countries = (countries == "").to_numpy().nonzero()[0]
+        if len(blank_countries):
+            st.warning(f"No country, so Artstor Country is left blank: {ids_at(list(blank_countries))}")
 
     # category 1-2: template population - creator + subject
-    if "Creator[34336]" in template_out.columns:
-        if template_creator and template_creator.strip():
-            template_out.loc[:, "Creator[34336]"] = template_creator.strip()
-    else:
-        st.error("**Template missing expected column: 'Creator[34336]'**")
-
-    if "Subject[34358]" in template_out.columns:
-        if template_subject and template_subject.strip():
-            template_out.loc[:, "Subject[34358]"] = template_subject.strip()
-    else:
-        st.error("**Template missing expected column: 'Subject[34358]'**")
+    if template_creator and template_creator.strip():
+        template_out.loc[:, "Creator[34336]"] = template_creator.strip()
+    if template_subject and template_subject.strip():
+        template_out.loc[:, "Subject[34358]"] = template_subject.strip()
 
     # category 1-3: template population - copyright + crediting info
-    if template_rights_type is not None:
-        if template_rights_text != "":
-            try:
-                template_out.loc[:, "Rights[34363]"] = template_rights_text
-                template_out.loc[:, "Rights/Access Information[2560402]"] = template_rights_text
-            except KeyError as e:
-                st.error(f"**Template missing expected column(s) for Copyright Information population: {e}**")
-        else:
-            st.warning("**Please enter Copyright Information.**")
-    
-    if template_credit_type is not None:
-        if template_credit_text != "":
-            try:
-                template_out.loc[:, "Notes[2560400]"] = template_credit_text
-            except KeyError as e:
-                st.error(f"**Template missing expected column(s) for Crediting Note population: {e}**")
-        else:
-            st.error("**Crediting Note cannot be blank.**")
+    if template_rights_type is not None and template_rights_text.strip():
+        template_out.loc[:, "Rights[34363]"] = template_rights_text.strip()
+        template_out.loc[:, "Rights/Access Information[2560402]"] = template_rights_text.strip()
+    if template_credit_type is not None and template_credit_text.strip():
+        template_out.loc[:, "Notes[2560400]"] = template_credit_text.strip()
 
     # save intermediate for future categories
     st.session_state["template_out"] = template_out
 
 # --- template column reduction for export (keep template order) ---
-    template_order = template_df.columns.tolist()
-    mentioned_cols = set()
-    for name in [
-        "SSID", "File Count", "Repository[34349]", "Image Repository[34365]",
-        "Send To Harvard[34382]", "In House Use Only[34383]", "Export Only In Group[34411]",
-        "Filename",
-        "Repository Classification Number[34364]", "Image Classification Number[34369]", "Repository Number[2560412]",
-        "Title[34338]",
-        "Date Description[34341]", "ARTstor Earliest Date[34342]", "ARTstor Latest Date[34343]",
-        "Earliest Date[2560433]", "Latest Date[2560435]",
-        "Materials/Techniques[34345]", "Work Type[34348]", "Materials Techniques Note[2560408]",
-        "Description[34357]",
-        "Creator[34336]", "Subject[34358]",
-        "Culture[34337]",
-        "Artstor Country[34356]",
-        "Rights[34363]", "Rights/Access Information[2560402]",
-        "Notes[2560400]",
-    ]:
-        mentioned_cols.add(name)
-
     non_empty_cols = set()
     for col in template_out.columns:
         series = template_out[col]
@@ -562,40 +606,28 @@ if urns_file and desc_file and template_df is not None:
         if has_content:
             non_empty_cols.add(col)
 
-    always_keep = {
-        "Creator[34336]",
-        "Subject[34358]",
-    }
-
     # final keep set:
     # - any columns with content
-    # - any columns explicitly mentioned in code
-    # - plus Creator/Subject/... (as required) always
-    keep_cols_set = non_empty_cols.union(mentioned_cols).union(always_keep)
-    keep_cols = [c for c in template_order if (c in keep_cols_set and c in template_out.columns)]
+    # - every column the app fills in (TEMPLATE_COLUMNS, including Creator/Subject even when blank)
+    keep_cols_set = non_empty_cols.union(TEMPLATE_COLUMNS)
+    keep_cols = [c for c in template_df.columns if (c in keep_cols_set and c in template_out.columns)]
     template_export = template_out.loc[:, keep_cols].copy()
 
-    # column reduction debug
-    # st.write(f"Total columns in template_out: {len(template_out.columns)}")
-    # st.write(f"Total columns after reduction: {len(template_export.columns)}")
-
-    # removed_cols = [c for c in template_out.columns if c not in template_export.columns]
-    # st.write(f"Columns removed: {len(removed_cols)}") 
-
-    # st.write(f"Columns with content_new: {len(non_empty_cols)}")
-    # st.write(f"Columns explicitly mentioned: {len(mentioned_cols)}")
-    # st.write(f"Always-keep columns: {always_keep}")  
-
 # --- preview ---
-    st.dataframe(template_export.head(10))
+    st.dataframe(template_export.head(10), hide_index=True)
+    st.caption(f"Showing the first {min(10, len(template_export))} of {len(template_export)} rows.")
 
 # --- export / download ---
+# the buttons stay visible once both files are uploaded, and are greyed out until everything is chosen
+if urns_file and desc_file:
+    if template_df is None:
+        missing_selections.append("a valid SharedShelf template (see the error above)")
     if missing_selections:
-        st.warning(
-            f"**Please select value(s) for {', '.join(missing_selections)} before downloading the populated template.**"
-        )
+        st.warning("Before downloading, choose or enter: " + ", ".join(dict.fromkeys(missing_selections)) + ".")
 
-    else:
+    can_download = template_export is not None and not missing_selections
+    xlsx_bytes, csv_bytes = b"", b""
+    if can_download:
         # - Excel -
         xlsx_output = io.BytesIO()
         with pd.ExcelWriter(xlsx_output, engine="openpyxl") as writer:
@@ -613,21 +645,26 @@ if urns_file and desc_file and template_df is not None:
                 for cell in row:
                     cell.border = border
                     cell.alignment = align_top
-
-        st.download_button(
-            label="Download Populated SharedShelf Template (Excel)",
-            data=xlsx_output.getvalue(),
-            file_name="JDMP_Populated_Template.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
+        xlsx_bytes = xlsx_output.getvalue()
 
         # - CSV -
         # use UTF-8 with BOM so Excel on Windows opens it without mojibake
         csv_bytes = template_export.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label="Download Populated SharedShelf Template (CSV)",
-            data=csv_bytes,
-            file_name="JDMP_Populated_Template.csv",
-            mime="text/csv",
-    )
 
+    # file name: JDMP_ + the URNs file's name (the batch)
+    batch_name = Path(urns_file.name).stem.strip() or "batch"
+    st.download_button(
+        label="Download Populated SharedShelf Template (Excel)",
+        type="primary",
+        data=xlsx_bytes,
+        file_name=f"JDMP_{batch_name}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        disabled=not can_download,
+    )
+    st.download_button(
+        label="Download Populated SharedShelf Template (CSV)",
+        data=csv_bytes,
+        file_name=f"JDMP_{batch_name}.csv",
+        mime="text/csv",
+        disabled=not can_download,
+    )
